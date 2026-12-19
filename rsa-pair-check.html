@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Проверка пары RSA-ключей</title>
+<style>
+:root{--bg:#f6f5f1;--fg:#1d2420;--mut:#5d675f;--card:#fff;--line:#cfd5cc;--ok:#1b6b3a;--okbg:#e3f2e8;--bad:#9b2226;--badbg:#f8e4e4;--warn:#7a5b00;--warnbg:#fbf1d3;--acc:#1f4d3a}
+@media (prefers-color-scheme:dark){:root{--bg:#121714;--fg:#e4eae5;--mut:#9aa69d;--card:#1a211d;--line:#33403a;--ok:#7fd69b;--okbg:#17301f;--bad:#f09a9d;--badbg:#341a1b;--warn:#e8c964;--warnbg:#332b10;--acc:#7fd69b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 Georgia,"Times New Roman",serif}
+main{max-width:860px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:1.7rem;margin:0 0 6px}
+p.lead{color:var(--mut);margin:0 0 22px;max-width:62ch}
+label{display:block;font-weight:bold;margin:18px 0 6px}
+textarea{width:100%;min-height:150px;padding:10px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--fg);font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;resize:vertical}
+textarea:focus,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button{margin-top:18px;padding:10px 22px;border:0;border-radius:4px;background:var(--acc);color:var(--bg);font:bold 1rem Georgia,serif;cursor:pointer}
+.note{color:var(--mut);font-size:.9rem;margin-top:6px}
+.res{margin-top:24px}
+.box{padding:12px 14px;border-radius:4px;margin:8px 0;border-left:5px solid}
+.ok{background:var(--okbg);border-color:var(--ok);color:var(--ok)}
+.bad{background:var(--badbg);border-color:var(--bad);color:var(--bad)}
+.warn{background:var(--warnbg);border-color:var(--warn);color:var(--warn)}
+.big{font-size:1.2rem;font-weight:bold}
+table{width:100%;border-collapse:collapse;margin-top:14px;font-size:.92rem}
+td,th{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+td.m{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+.tw{overflow-x:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>Проверка пары RSA-ключей</h1>
+<p class="lead">Вставьте публичный и приватный ключ. Страница сравнивает модуль и экспоненту, проверяет n = p·q и пробное шифрование. Всё считается в браузере, ключи никуда не отправляются.</p>
+
+<label for="pub">Публичный ключ</label>
+<textarea id="pub" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY----- ... -----END PUBLIC KEY-----">-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCiAq2rVLGPPbfuAN6qTIilYp45
+rWzoRZXA9YG9hkSlOWsbwLo98FQoD7RLNRLEOQtEsyo4dELKcMuxyYpDUEnAahJH
+sg76DmhAb6SgInO932LFWgxulU9OXsaaFdVU+dlvr+va4NIXqljyrI6LRENldAK7
+MEg3SjsYRNZdnfPwfwIDAQAB
+-----END PUBLIC KEY-----</textarea>
+
+<label for="prv">Приватный ключ</label>
+<textarea id="prv" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----"></textarea>
+<p class="note">Строки BEGIN и END необязательны: можно вставить только base64. Пробелы и переносы строк игнорируются. Поддерживаются PKCS#8, PKCS#1 (RSA PRIVATE KEY), SPKI, RSA PUBLIC KEY и строка ssh-rsa. Зашифрованные ключи не поддерживаются.</p>
+
+<button id="go" type="button">Проверить</button>
+<div class="res" id="out" aria-live="polite"></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+function tlv(b, o) {
+  if (o + 2 > b.length) throw new Error("обрыв данных DER");
+  const tag = b[o]; let l = b[o + 1], h = 2;
+  if (l & 0x80) {
+    const n = l & 0x7f;
+    if (n === 0 || n > 4) throw new Error("неверная длина DER");
+    l = 0;
+    for (let i = 0; i < n; i++) l = l * 256 + b[o + 2 + i];
+    h = 2 + n;
+  }
+  const e = o + h + l;
+  if (e > b.length) throw new Error("длина данных превышает размер ключа (ключ обрезан или повреждён)");
+  return { tag, s: o + h, e };
+}
+function kids(b, s, e) {
+  const r = []; let o = s;
+  while (o < e) { const t = tlv(b, o); r.push(t); o = t.e; }
+  return r;
+}
+function big(b, t) {
+  let x = 0n;
+  for (let i = t.s; i < t.e; i++) x = (x << 8n) | BigInt(b[i]);
+  return x;
+}
+
+function parseDER(b) {
+  const root = tlv(b, 0);
+  if (root.tag !== 0x30) throw new Error("ожидалась структура SEQUENCE, это не ключ");
+  const k = kids(b, root.s, root.e);
+  if (k.length === 2 && k[0].tag === 2 && k[1].tag === 2)
+    return { kind: "RSAPublicKey (PKCS#1)", pub: true, n: big(b, k[0]), e: big(b, k[1]) };
+  if (k.length >= 2 && k[0].tag === 0x30 && k[1].tag === 3) {
+    const inner = tlv(b, k[1].s + 1);
+    const kk = kids(b, inner.s, inner.e);
+    if (kk.length !== 2) throw new Error("в SPKI нет пары n, e");
+    return { kind: "SubjectPublicKeyInfo (SPKI)", pub: true, n: big(b, kk[0]), e: big(b, kk[1]) };
+  }
+  if (k.length >= 9 && k[0].tag === 2 && k[1].tag === 2)
+    return { kind: "RSAPrivateKey (PKCS#1)", pub: false, n: big(b, k[1]), e: big(b, k[2]), d: big(b, k[3]), p: big(b, k[4]), q: big(b, k[5]) };
+  if (k.length >= 3 && k[0].tag === 2 && k[1].tag === 0x30 && k[2].tag === 4) {
+    const r = parseDER(b.slice(k[2].s, k[2].e));
+    r.kind = "PrivateKeyInfo (PKCS#8) → " + r.kind;
+    return r;
+  }
+  throw new Error("неизвестная структура ключа (не RSA или повреждён)");
+}
+
+function parseSSH(text) {
+  const m = text.trim().match(/^ssh-rsa\s+([A-Za-z0-9+\/=]+)/);
+  if (!m) return null;
+  const b = b64(m[1]);
+  let o = 0; const parts = [];
+  while (o + 4 <= b.length) {
+    const l = (b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3]) >>> 0;
+    parts.push(b.slice(o + 4, o + 4 + l)); o += 4 + l;
+  }
+  const toBig = a => a.reduce((x, v) => (x << 8n) | BigInt(v), 0n);
+  if (parts.length < 3) throw new Error("битый ssh-rsa блок");
+  return { kind: "OpenSSH ssh-rsa", pub: true, e: toBig(parts[1]), n: toBig(parts[2]) };
+}
+
+function b64(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  const bad = s.match(/[^A-Za-z0-9+\/=]/);
+  if (bad) throw new Error("недопустимый символ в base64: «" + bad[0] + "»");
+  s = s.replace(/=+$/, "");
+  if (s.length % 4 === 1) throw new Error("неверная длина base64 (ключ обрезан или потеряны символы)");
+  s += "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob(s);
+  return Uint8Array.from(bin, c => c.charCodeAt(0));
+}
+
+// Снимает префикс/суффикс BEGIN/END, если они есть, и сообщает о проблемах.
+function load(text, want) {
+  const warns = [];
+  const marks = [...text.matchAll(/-----(BEGIN|END) ([A-Z0-9 ]+)-----/g)].map(m => ({ t: m[1], l: m[2] }));
+  const begin = marks.find(m => m.t === "BEGIN"), end = marks.find(m => m.t === "END");
+  if (marks.length) {
+    if (begin && !end) warns.push("Есть строка BEGIN, но нет END: ключ мог быть вставлен не целиком.");
+    if (end && !begin) warns.push("Есть строка END, но нет BEGIN.");
+    if (begin && end && begin.l !== end.l) warns.push("Метки BEGIN («" + begin.l + "») и END («" + end.l + "») не совпадают.");
+    const lab = (begin || end).l;
+    if (/ENCRYPTED/.test(lab)) throw new Error("ключ зашифрован паролем, расшифруйте его: openssl rsa -in key.pem -out plain.pem");
+    if (want === "pub" && /PRIVATE/.test(lab)) warns.push("В поле публичного ключа стоит метка PRIVATE KEY.");
+    if (want === "prv" && /PUBLIC/.test(lab)) warns.push("В поле приватного ключа стоит метка PUBLIC KEY.");
+  }
+  if (/Proc-Type:.*ENCRYPTED|DEK-Info:/.test(text)) throw new Error("ключ зашифрован паролем, расшифруйте его: openssl rsa -in key.pem -out plain.pem");
+  const ssh = parseSSH(text);
+  if (ssh) return { key: ssh, warns };
+  const body = text.replace(/-----(BEGIN|END)[^-]*-----/g, "").replace(/\s+/g, "");
+  if (!body) throw new Error("поле пустое");
+  let key;
+  try { key = parseDER(b64(body)); }
+  catch (e) { throw new Error("не удалось разобрать ключ: " + e.message); }
+  if (want === "pub" && !key.pub) warns.push("Это приватный ключ, из него взята только публичная часть.");
+  return { key, warns };
+}
+
+function modpow(b, e, m) {
+  let r = 1n; b %= m;
+  while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; }
+  return r;
+}
+const bits = x => x.toString(2).length;
+const hex = x => x.toString(16);
+const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const box = (cls, html) => `<div class="box ${cls}">${html}</div>`;
+
+function run() {
+  const out = $("out"); let html = "";
+  let pub, prv;
+  try { pub = load($("pub").value, "pub"); }
+  catch (e) { html += box("bad", "<b>Публичный ключ:</b> " + esc(e.message)); }
+  try { prv = load($("prv").value, "prv"); }
+  catch (e) { html += box("bad", "<b>Приватный ключ:</b> " + esc(e.message)); }
+  for (const x of [pub, prv]) if (x) x.warns.forEach(w => html += box("warn", esc(w)));
+
+  if (pub) {
+    const k = pub.key;
+    html += box("ok", `Публичный ключ разобран: ${esc(k.kind)}, ${bits(k.n)} бит, e = ${k.e}`);
+    if (bits(k.n) < 2048) html += box("warn", "Ключ короче 2048 бит и считается устаревшим.");
+  }
+  if (pub && prv) {
+    const a = pub.key, b = prv.key;
+    if (b.pub) {
+      html += box("bad", "В поле приватного ключа лежит публичный ключ, пару проверить нельзя.");
+    } else {
+      const sameN = a.n === b.n, sameE = a.e === b.e;
+      const pq = b.p * b.q === b.n;
+      const m = 0x1234567890abcdefn % b.n;
+      const rt = modpow(modpow(m, b.e, b.n), b.d, b.n) === m;
+      const okAll = sameN && sameE && pq && rt;
+      html += box(okAll ? "ok" : "bad", `<span class="big">${okAll ? "Это пара: ключи подходят друг к другу" : "Это не пара"}</span>`);
+      html += `<div class="tw"><table>
+<tr><th>Проверка</th><th>Результат</th></tr>
+<tr><td>Модуль n совпадает</td><td>${sameN ? "да" : "нет"}</td></tr>
+<tr><td>Экспонента e совпадает</td><td>${sameE ? "да" : "нет"}</td></tr>
+<tr><td>Приватный ключ: p·q = n</td><td>${pq ? "да" : "нет"}</td></tr>
+<tr><td>Пробное шифрование и расшифровка</td><td>${rt ? "успешно" : "ошибка"}</td></tr>
+<tr><td>Формат публичного / приватного</td><td>${esc(a.kind)} / ${esc(b.kind)}</td></tr>
+<tr><td>n публичного (hex)</td><td class="m">${hex(a.n)}</td></tr>
+<tr><td>n приватного (hex)</td><td class="m">${hex(b.n)}</td></tr>
+</table></div>`;
+    }
+  }
+  out.innerHTML = html;
+}
+$("go").addEventListener("click", run);
+</script>
+</body>
+</html>
